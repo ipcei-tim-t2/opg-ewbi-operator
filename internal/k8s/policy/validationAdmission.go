@@ -19,158 +19,169 @@ package k8sPolicy
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/neonephos-katalis/opg-ewbi-operator/api/operator/v1beta1"
 	"github.com/neonephos-katalis/opg-ewbi-operator/internal/opg"
-	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/utils/ptr"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicybindings,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicybindings,verbs=get;list;watch
 
-// FederationReconciler reconciles a Federation object
+const (
+	// AllowedHostContextsAnnotation stores comma-separated HOST federationContextIds authorized within a Namespace.
+	AllowedHostContextsAnnotation = "katalis.com/allowed-host-federation-contexts"
+
+	// AllowedGuestContextsAnnotation stores comma-separated GUEST federationContextIds authorized within a Namespace.
+	AllowedGuestContextsAnnotation = "katalis.com/allowed-guest-federation-contexts"
+
+	// AllowedPartnerIDsAnnotation optionally restricts which origOPFederationId values are permitted in a Namespace.
+	AllowedPartnerIDsAnnotation = "katalis.com/allowed-partner-ids"
+)
+
+// FederationReconciler manages namespace context annotations evaluated by static ValidatingAdmissionPolicies.
 type FederationReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 	opg.OPGClientsMapInterface
 }
 
-func (r *FederationReconciler) FederationContextIdPolicy(ctx context.Context, role v1beta1.FederationRelation, policyName string, action string, federationContextID string) error {
+// AnnotationKeyForRole returns the Namespace annotation key used to authorize federationContextIds for the given role.
+func AnnotationKeyForRole(role v1beta1.FederationRelation) (string, error) {
+	switch role {
+	case v1beta1.FederationRelationHost:
+		return AllowedHostContextsAnnotation, nil
+	case v1beta1.FederationRelationGuest:
+		return AllowedGuestContextsAnnotation, nil
+	default:
+		return "", fmt.Errorf("unsupported federation relation role: %q", role)
+	}
+}
+
+// FederationContextIdPolicy synchronizes the target Namespace's allowed federationContextIds annotation
+// evaluated by the static Helm/Kustomize ValidatingAdmissionPolicy manifests.
+func (r *FederationReconciler) FederationContextIdPolicy(
+	ctx context.Context,
+	namespace string,
+	role v1beta1.FederationRelation,
+	policyName string,
+	action string,
+	federationContextID string,
+) error {
 	log := ctrl.Log
-	listFed := &v1beta1.FederationList{}
 
-	// Retrive all the federations and filter by the specified role and federationContextID
-	if err := r.Client.List(ctx, listFed); err != nil {
-		log.Error(err, ">>> [Federation] Failed to list Federations")
+	annKey, err := AnnotationKeyForRole(role)
+	if err != nil {
 		return err
 	}
 
-	idMap := make(map[string]bool)
-	// List all the federations and filter by the specified role and federationContextID
-	for _, fed := range listFed.Items {
-		// Add the federationContextId to the map if it matches the role and has a non-empty federationContextId
-		if fed.Spec.FederationData.RelationType == string(role) && fed.Status.FederationContextId != "" {
-			idMap[fed.Status.FederationContextId] = true
-		}
+	if action != "add" && action != "remove" {
+		return fmt.Errorf("invalid action: %s", action)
 	}
 
-	// Handle the action on the specific element
-	if federationContextID != "" {
-		switch action {
-		case "remove":
-			// Delete the element from the map (useful in case it has already appeared in the List cache)
-			delete(idMap, federationContextID)
-		case "add":
-			// Add the element to the map (useful in case it has not yet appeared in the List cache)
-			idMap[federationContextID] = true
-		default:
-			log.Error(fmt.Errorf("invalid action"), ">>> [Federation][Policy] Invalid action provided", "action", action)
-			return fmt.Errorf("invalid action: %s", action)
+	if federationContextID == "" {
+		if action == "add" {
+			return fmt.Errorf("federationContextId cannot be empty when adding policy context")
 		}
+		return nil
 	}
 
-	// Transform the map into a slice of strings to be used in the CEL expression
-	var federationContextIds []string
-	for id := range idMap {
-		federationContextIds = append(federationContextIds, id)
+	if namespace == "" {
+		return fmt.Errorf("namespace cannot be empty when updating context policy")
 	}
 
-	// Build the CEL expression based on the federationContextIds and the role
-	celList := "[]"
-	if len(federationContextIds) > 0 {
-		var celListItems []string
-		for _, id := range federationContextIds {
-			celListItems = append(celListItems, fmt.Sprintf(`"%s"`, id))
-		}
-		celList = fmt.Sprintf("[%s]", strings.Join(celListItems, ","))
+	if err := r.updateNamespaceContexts(ctx, namespace, annKey, action, federationContextID); err != nil {
+		return err
 	}
-	celExpression := fmt.Sprintf(`
-	(request.operation == 'DELETE' ? 
-		(has(oldObject.spec) && has(oldObject.spec.relationType) &&
-		(oldObject.spec.relationType == '%s' ? 
-			(has(oldObject.spec.federationContextId) && oldObject.spec.federationContextId in %s) : true)) 
-	: 
-		(has(object.spec) && has(object.spec.relationType) &&
-		(object.spec.relationType == '%s' ? 
-			(has(object.spec.federationContextId) && object.spec.federationContextId in %s) : true))
+
+	log.Info(">>> [Federation][Policy] Synchronized namespace context annotation",
+		"namespace", namespace,
+		"role", role,
+		"policyName", policyName,
+		"action", action,
+		"federationContextId", federationContextID,
 	)
-`, string(role), celList, string(role), celList)
-
-	// Build and Patch the ValidatingAdmissionPolicy
-	policy := &admissionregistrationv1.ValidatingAdmissionPolicy{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "admissionregistration.k8s.io/v1",
-			Kind:       "ValidatingAdmissionPolicy",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name: policyName,
-		},
-		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
-			FailurePolicy: ptr.To(admissionregistrationv1.Fail),
-			MatchConstraints: &admissionregistrationv1.MatchResources{
-				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
-					{
-						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
-							Operations: []admissionregistrationv1.OperationType{
-								admissionregistrationv1.Create,
-								admissionregistrationv1.Update,
-								admissionregistrationv1.Delete,
-							},
-							Rule: admissionregistrationv1.Rule{
-								APIGroups:   []string{"opg.ewbi.katalis.com"},
-								APIVersions: []string{"v1beta1"},
-								Resources:   []string{"images", "artefacts", "applicationonboardings", "applicationdeployments", "consumptionmonitorings"},
-							},
-						},
-					},
-				},
-			},
-			Validations: []admissionregistrationv1.Validation{
-				{
-					Expression: celExpression,
-					Message:    "No federationContextId found in the list of federationContextIds accepted",
-				},
-			},
-		},
-	}
-
-	err := r.Client.Patch(ctx, policy, client.Apply, client.ForceOwnership, client.FieldOwner("federation-controller"))
-	if err != nil {
-		log.Error(err, ">>> [Federation][Policy] Impossible to patch ValidatingAdmissionPolicy", "policyName", policyName)
-		return err
-	}
-
-	// Build and Patch the Binding (remains unchanged)
-	bindingName := policyName + "-binding"
-	binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "admissionregistration.k8s.io/v1",
-			Kind:       "ValidatingAdmissionPolicyBinding",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name: bindingName,
-		},
-		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
-			PolicyName: policyName,
-			ValidationActions: []admissionregistrationv1.ValidationAction{
-				admissionregistrationv1.Deny,
-			},
-			MatchResources: &admissionregistrationv1.MatchResources{},
-		},
-	}
-
-	err = r.Client.Patch(ctx, binding, client.Apply, client.ForceOwnership, client.FieldOwner("federation-controller"))
-	if err != nil {
-		log.Error(err, ">>> [Federation][Policy] Impossible to patch ValidatingAdmissionPolicyBinding", "bindingName", bindingName)
-		return err
-	}
-
-	log.Info(">>> [Federation][Policy] SUCCESSFULLY", "policyName", policyName, "validIDsCount", len(federationContextIds), "actionPerformed", action)
 	return nil
+}
+
+func (r *FederationReconciler) updateNamespaceContexts(
+	ctx context.Context,
+	namespace string,
+	annKey string,
+	action string,
+	federationContextID string,
+) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var ns corev1.Namespace
+		if err := r.Client.Get(ctx, client.ObjectKey{Name: namespace}, &ns); err != nil {
+			if apierrors.IsNotFound(err) && action == "remove" {
+				return nil
+			}
+			return fmt.Errorf("failed to get namespace %q: %w", namespace, err)
+		}
+
+		origNs := ns.DeepCopy()
+		if ns.Annotations == nil {
+			ns.Annotations = make(map[string]string)
+		}
+
+		idSet := parseCommaList(ns.Annotations[annKey])
+		_, alreadyPresent := idSet[federationContextID]
+
+		if action == "add" {
+			if alreadyPresent {
+				return nil
+			}
+			idSet[federationContextID] = true
+		} else {
+			if !alreadyPresent {
+				return nil
+			}
+			delete(idSet, federationContextID)
+		}
+
+		if len(idSet) == 0 {
+			delete(ns.Annotations, annKey)
+		} else {
+			ns.Annotations[annKey] = formatSortedSet(idSet)
+		}
+
+		if err := r.Client.Patch(ctx, &ns, client.MergeFrom(origNs)); err != nil {
+			if apierrors.IsNotFound(err) && action == "remove" {
+				return nil
+			}
+			return err
+		}
+		return nil
+	})
+}
+
+func parseCommaList(raw string) map[string]bool {
+	res := make(map[string]bool)
+	if strings.TrimSpace(raw) == "" {
+		return res
+	}
+	for _, item := range strings.Split(raw, ",") {
+		trimmed := strings.TrimSpace(item)
+		if trimmed != "" {
+			res[trimmed] = true
+		}
+	}
+	return res
+}
+
+func formatSortedSet(set map[string]bool) string {
+	items := make([]string, 0, len(set))
+	for k := range set {
+		items = append(items, k)
+	}
+	sort.Strings(items)
+	return strings.Join(items, ",")
 }

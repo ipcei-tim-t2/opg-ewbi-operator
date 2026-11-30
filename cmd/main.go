@@ -198,6 +198,7 @@ func main() {
 		Client:                 mgr.GetClient(),
 		Scheme:                 mgr.GetScheme(),
 		OPGClientsMapInterface: opgClients,
+		Recorder:               mgr.GetEventRecorderFor("federation-controller"),
 		K8sClient: &k8s.FederationReconciler{
 			Client:                 mgr.GetClient(),
 			Scheme:                 mgr.GetScheme(),
@@ -288,6 +289,7 @@ func main() {
 		Client:                 mgr.GetClient(),
 		Scheme:                 mgr.GetScheme(),
 		OPGClientsMapInterface: opgClients,
+		Recorder:               mgr.GetEventRecorderFor("applicationdeployment-controller"),
 		K8sClient: &k8s.ApplicationDeploymentReconciler{
 			Client:                 mgr.GetClient(),
 			Scheme:                 mgr.GetScheme(),

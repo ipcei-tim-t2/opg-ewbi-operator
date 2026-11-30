@@ -21,12 +21,8 @@ rules:
   - validatingadmissionpolicies
   - validatingadmissionpolicybindings
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
 {{- if not .Values.clusterWide }}
 ---
@@ -37,6 +33,25 @@ metadata:
   namespace: {{ .Release.Namespace }}
 rules:
 {{- end }}
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - resourcequotas
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - ""
   resources:

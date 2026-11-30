@@ -18,11 +18,14 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -32,6 +35,7 @@ import (
 	"github.com/neonephos-katalis/opg-ewbi-operator/api/operator/v1beta1"
 	k8s "github.com/neonephos-katalis/opg-ewbi-operator/internal/k8s"
 	"github.com/neonephos-katalis/opg-ewbi-operator/internal/opg"
+	"github.com/neonephos-katalis/opg-ewbi-operator/internal/quota"
 	rest "github.com/neonephos-katalis/opg-ewbi-operator/internal/rest"
 	"github.com/neonephos-katalis/opg-ewbi-operator/pkg/uuid"
 )
@@ -43,6 +47,7 @@ type ApplicationDeploymentReconciler struct {
 	opg.OPGClientsMapInterface
 	K8sClient  *k8s.ApplicationDeploymentReconciler
 	RestClient *rest.ApplicationDeploymentReconciler
+	Recorder   record.EventRecorder
 }
 type ExternalAppDeployClient interface {
 	CreateApplicationDeployment(ctx context.Context, f *v1beta1.ApplicationDeployment, fed *v1beta1.Federation) error
@@ -183,6 +188,32 @@ func (r *ApplicationDeploymentReconciler) Reconcile(ctx context.Context, req ctr
 	if !isGuest {
 		// Host ApplicationDeployment handling
 		if isNewAppDeploy {
+			if qErr := quota.ValidateApplicationDeployment(ctx, r.Client, &appDeploy); qErr != nil {
+				var vErr *quota.ViolationError
+				if errors.As(qErr, &vErr) {
+					log.Error(qErr, ">>> [AppDeploy][Quota] Rejected Host ApplicationDeployment.",
+						"name", appDeploy.Name,
+						"namespace", appDeploy.Namespace,
+						"reason", vErr.Reason,
+						"zoneId", appDeploy.Spec.ZoneId,
+					)
+					if appDeploy.Annotations == nil {
+						appDeploy.Annotations = make(map[string]string)
+					}
+					appDeploy.Annotations[quota.QuotaRejectionAnnotation] = vErr.Error()
+					appDeploy.Status.AppInstanceInfo.AppInstIdentifier = uuid.Base62(appDeploy.Spec.FederationContextId, appDeploy.Spec.AppId, appDeploy.Spec.AppInstanceId)
+					appDeploy.Status.AppInstanceInfo.AppInstanceState = v1beta1.ApplicationDeploymentStateFailed
+					appDeploy.Labels[v1beta1.ResourceIdLabel] = "appdeploy-" + uuid.V5(appDeploy.Spec.FederationContextId+appDeploy.Spec.AppId+appDeploy.Spec.AppInstanceId)
+					if r.Recorder != nil {
+						r.Recorder.Eventf(&appDeploy, corev1.EventTypeWarning, vErr.Reason, "%s", vErr.Message)
+					}
+					return ctrl.Result{}, nil
+				}
+				log.Error(qErr, ">>> [AppDeploy][Quota] Failed to validate ApplicationDeployment quota.",
+					"name", appDeploy.Name, "namespace", appDeploy.Namespace)
+				return ctrl.Result{}, qErr
+			}
+			delete(appDeploy.Annotations, quota.QuotaRejectionAnnotation)
 			// Deve rispettare il pattern: [A-Za-z0-9][A-Za-z0-9_]{6,62}[A-Za-z0-9]$`
 			appDeploy.Status.AppInstanceInfo.AppInstIdentifier = uuid.Base62(appDeploy.Spec.FederationContextId, appDeploy.Spec.AppId, appDeploy.Spec.AppInstanceId)
 			appDeploy.Status.AppInstanceInfo.AppInstanceState = v1beta1.ApplicationDeploymentStatePending

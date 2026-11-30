@@ -7,16 +7,22 @@ metadata:
   name: opg-ewbi-manager-policy-{{ .Release.Namespace }}
 rules:
 - apiGroups:
-    - admissionregistration.k8s.io
+  - ""
   resources:
-    - validatingadmissionpolicies
-    - validatingadmissionpolicybindings
+  - namespaces
   verbs:
-    - create
-    - delete
-    - get
-    - list
-    - patch
-    - update
-    - watch
+  - get
+  - list
+  - watch
+  - patch
+  - update
+- apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - validatingadmissionpolicies
+  - validatingadmissionpolicybindings
+  verbs:
+  - get
+  - list
+  - watch
 {{- end -}}

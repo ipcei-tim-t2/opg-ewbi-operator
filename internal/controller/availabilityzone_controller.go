@@ -32,6 +32,7 @@ import (
 	"github.com/neonephos-katalis/opg-ewbi-operator/api/operator/v1beta1"
 	k8s "github.com/neonephos-katalis/opg-ewbi-operator/internal/k8s"
 	"github.com/neonephos-katalis/opg-ewbi-operator/internal/opg"
+	"github.com/neonephos-katalis/opg-ewbi-operator/internal/quota"
 	rest "github.com/neonephos-katalis/opg-ewbi-operator/internal/rest"
 	"github.com/neonephos-katalis/opg-ewbi-operator/pkg/uuid"
 )
@@ -41,8 +42,17 @@ type ZoneReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 	opg.OPGClientsMapInterface
-	K8sClient  *k8s.ZoneReconciler
-	RestClient *rest.ZoneReconciler
+	K8sClient        *k8s.ZoneReconciler
+	RestClient       *rest.ZoneReconciler
+	GovernanceConfig *quota.GovernanceConfig
+}
+
+func (r *ZoneReconciler) syncGovernance(ctx context.Context, zone *v1beta1.AvailabilityZone) error {
+	cfg := quota.DefaultGovernanceConfigFromEnv()
+	if r.GovernanceConfig != nil {
+		cfg = *r.GovernanceConfig
+	}
+	return quota.SyncPartnerNamespaceGovernance(ctx, r.Client, cfg, zone.Namespace, nil, zone)
 }
 
 type ExternalAzClient interface {
@@ -175,6 +185,11 @@ func (r *ZoneReconciler) Reconcile(
 				log.Error(err, ">>> [AZ] Error deleting external AZ.", "name", zone.Name, "namespace", zone.Namespace)
 				return ctrl.Result{}, err
 			}
+		} else {
+			if govErr := r.syncGovernance(ctx, &zone); govErr != nil {
+				log.Error(govErr, ">>> [AZ][Governance] Error syncing partner namespace quota during zone deletion.", "name", zone.Name, "namespace", zone.Namespace)
+				return ctrl.Result{}, govErr
+			}
 		}
 		if controllerutil.RemoveFinalizer(&zone, v1beta1.AvailabilityZoneFinalizer) {
 			log.Info(">>> [AZ] Removed basic finalizer for AZ, exiting...", "name", zone.Name, "namespace", zone.Namespace)
@@ -208,6 +223,10 @@ func (r *ZoneReconciler) Reconcile(
 			} else {
 				log.Info(">>> [AZ][K8s] Resource updated (GUEST via watcher update through the resource)", "name", zone.Name, "namespace", zone.Namespace)
 			}
+		}
+		if govErr := r.syncGovernance(ctx, &zone); govErr != nil {
+			log.Error(govErr, ">>> [AZ][Governance] Error syncing partner namespace quota.", "name", zone.Name, "namespace", zone.Namespace)
+			return ctrl.Result{}, govErr
 		}
 	} else {
 		// Guest AZ handling

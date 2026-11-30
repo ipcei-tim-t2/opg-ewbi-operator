@@ -1,0 +1,101 @@
+{{- if .Values.rbac.enable }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    {{- include "chart.labels" . | nindent 4 }}
+  name: opg-ewbi-fedhost-validation-policy-{{ .Release.Namespace }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["opg.ewbi.katalis.com"]
+        apiVersions: ["v1beta1"]
+        operations: ["CREATE", "UPDATE"]
+        resources:
+          - federations
+      - apiGroups: ["opg.ewbi.katalis.com"]
+        apiVersions: ["v1beta1"]
+        operations: ["CREATE", "UPDATE"]
+        resources:
+          - availabilityzones
+          - images
+          - artefacts
+          - applicationonboardings
+          - applicationdeployments
+          - consumptionmonitorings
+  validations:
+    - expression: >-
+        request.resource.resource != 'federations' ||
+        !(has(object.spec.federationData) && has(object.spec.federationData.relationType) && object.spec.federationData.relationType == 'HOST') ||
+        !(has(namespaceObject.metadata.annotations) && 'katalis.com/allowed-partner-ids' in namespaceObject.metadata.annotations) ||
+        (has(object.spec.federationData.origOPFederationId) && size(object.spec.federationData.origOPFederationId) > 0 && object.spec.federationData.origOPFederationId in namespaceObject.metadata.annotations['katalis.com/allowed-partner-ids'].split(','))
+      message: "origOPFederationId is not authorized in this namespace"
+    - expression: >-
+        request.resource.resource == 'federations' ||
+        !(has(object.spec) && has(object.spec.relationType) && object.spec.relationType == 'HOST') ||
+        (has(object.spec.federationContextId) && size(object.spec.federationContextId) > 0 && has(namespaceObject.metadata.annotations) && 'katalis.com/allowed-host-federation-contexts' in namespaceObject.metadata.annotations && object.spec.federationContextId in namespaceObject.metadata.annotations['katalis.com/allowed-host-federation-contexts'].split(','))
+      message: "federationContextId is not authorized for HOST resources in this namespace"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    {{- include "chart.labels" . | nindent 4 }}
+  name: opg-ewbi-fedhost-validation-policy-{{ .Release.Namespace }}-binding
+spec:
+  policyName: opg-ewbi-fedhost-validation-policy-{{ .Release.Namespace }}
+  validationActions: ["Deny"]
+{{- if not .Values.clusterWide }}
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+{{- else }}
+  matchResources: {}
+{{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    {{- include "chart.labels" . | nindent 4 }}
+  name: opg-ewbi-fedguest-validation-policy-{{ .Release.Namespace }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["opg.ewbi.katalis.com"]
+        apiVersions: ["v1beta1"]
+        operations: ["CREATE", "UPDATE"]
+        resources:
+          - availabilityzones
+          - images
+          - artefacts
+          - applicationonboardings
+          - applicationdeployments
+          - consumptionmonitorings
+  validations:
+    - expression: >-
+        !(has(object.spec) && has(object.spec.relationType) && object.spec.relationType == 'GUEST') ||
+        (has(object.spec.federationContextId) && size(object.spec.federationContextId) > 0 && has(namespaceObject.metadata.annotations) && 'katalis.com/allowed-guest-federation-contexts' in namespaceObject.metadata.annotations && object.spec.federationContextId in namespaceObject.metadata.annotations['katalis.com/allowed-guest-federation-contexts'].split(','))
+      message: "federationContextId is not authorized for GUEST resources in this namespace"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    {{- include "chart.labels" . | nindent 4 }}
+  name: opg-ewbi-fedguest-validation-policy-{{ .Release.Namespace }}-binding
+spec:
+  policyName: opg-ewbi-fedguest-validation-policy-{{ .Release.Namespace }}
+  validationActions: ["Deny"]
+{{- if not .Values.clusterWide }}
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+{{- else }}
+  matchResources: {}
+{{- end }}
+{{- end -}}

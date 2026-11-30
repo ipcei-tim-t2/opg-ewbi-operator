@@ -22,9 +22,14 @@ spec:
       - consumptionmonitorings
   matchConditions:
   - name: exclude-controller-manager
-    # WARNING update the following line with the correct name for guest's service account
+{{- if and .Values.hostDeleteProtection .Values.hostDeleteProtection.allowedUsers }}
+    expression: >-
+      !(request.userInfo.username in [{{- range $i, $u := .Values.hostDeleteProtection.allowedUsers }}{{- if $i }}, {{ end }}{{ $u | quote }}{{- end }}])
+{{- else }}
+    # WARNING update hostDeleteProtection.allowedUsers (or the username below) for the guest service account / OIDC identity
     expression: >-
       request.userInfo.username != "system:serviceaccount:host:guest-sa"
+{{- end }}
   validations:
   - expression: >-
       !(

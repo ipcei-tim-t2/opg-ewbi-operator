@@ -119,4 +119,17 @@ certmanager:
 networkPolicy:
   enable: false
 
+# [TENANT GOVERNANCE]: Reconcile ResourceQuota and Pod Security Standards (PSS) on dedicated partner namespaces
+tenantGovernance:
+  enabled: true
+  pss:
+    enforce: "baseline"
+    audit: "restricted"
+    warn: "restricted"
+    version: "latest"
+  defaultQuota:
+    cpu: "4"
+    memory: "8Gi"
+    pods: "50"
+
 clusterWide: false

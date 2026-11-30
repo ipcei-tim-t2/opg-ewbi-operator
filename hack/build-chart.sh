@@ -257,6 +257,19 @@ certmanager:
 networkPolicy:
   enable: false
 
+# [TENANT GOVERNANCE]: Reconcile ResourceQuota and Pod Security Standards (PSS) on dedicated partner namespaces
+tenantGovernance:
+  enabled: true
+  pss:
+    enforce: "baseline"
+    audit: "restricted"
+    warn: "restricted"
+    version: "latest"
+  defaultQuota:
+    cpu: "4"
+    memory: "8Gi"
+    pods: "50"
+
 clusterWide: false
 EOF
 
@@ -377,6 +390,30 @@ spec:
                   fieldPath: metadata.namespace
             - name: CONTROLLER_CLUSTER_WIDE
               value: {{ .Values.clusterWide | default false | quote }}
+          {{- with .Values.tenantGovernance }}
+            {{- if hasKey . "enabled" }}
+            - name: PARTNER_GOVERNANCE_ENABLED
+              value: {{ .enabled | quote }}
+            {{- end }}
+            {{- with .pss }}
+            - name: PARTNER_PSS_ENFORCE
+              value: {{ .enforce | default "" | quote }}
+            - name: PARTNER_PSS_AUDIT
+              value: {{ .audit | default "" | quote }}
+            - name: PARTNER_PSS_WARN
+              value: {{ .warn | default "" | quote }}
+            - name: PARTNER_PSS_VERSION
+              value: {{ .version | default "" | quote }}
+            {{- end }}
+            {{- with .defaultQuota }}
+            - name: PARTNER_QUOTA_DEFAULT_CPU
+              value: {{ .cpu | default "" | quote }}
+            - name: PARTNER_QUOTA_DEFAULT_MEMORY
+              value: {{ .memory | default "" | quote }}
+            - name: PARTNER_QUOTA_DEFAULT_PODS
+              value: {{ .pods | default "" | quote }}
+            {{- end }}
+          {{- end }}
           {{- if .Values.controllerManager.container.env }}
             {{- range $key, $value := .Values.controllerManager.container.env }}
             - name: {{ $key }}

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"time"
 
@@ -35,10 +36,14 @@ import (
 	"github.com/neonephos-katalis/opg-ewbi-operator/internal/k8s"
 	policy "github.com/neonephos-katalis/opg-ewbi-operator/internal/k8s/policy"
 	"github.com/neonephos-katalis/opg-ewbi-operator/internal/opg"
+	"github.com/neonephos-katalis/opg-ewbi-operator/internal/options"
+	"github.com/neonephos-katalis/opg-ewbi-operator/internal/quota"
 	"github.com/neonephos-katalis/opg-ewbi-operator/internal/rest"
 
 	"github.com/neonephos-katalis/opg-ewbi-operator/pkg/uuid"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
@@ -48,9 +53,19 @@ type FederationReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 	opg.OPGClientsMapInterface
-	K8sClient  *k8s.FederationReconciler
-	K8sPolicy  *policy.FederationReconciler
-	RestClient *rest.FederationReconciler
+	K8sClient        *k8s.FederationReconciler
+	K8sPolicy        *policy.FederationReconciler
+	RestClient       *rest.FederationReconciler
+	GovernanceConfig *quota.GovernanceConfig
+	Recorder         record.EventRecorder
+}
+
+func (r *FederationReconciler) syncGovernance(ctx context.Context, fed *v1beta1.Federation) error {
+	cfg := quota.DefaultGovernanceConfigFromEnv()
+	if r.GovernanceConfig != nil {
+		cfg = *r.GovernanceConfig
+	}
+	return quota.SyncPartnerNamespaceGovernance(ctx, r.Client, cfg, fed.Namespace, fed, nil)
 }
 
 type ExternalFederationClient interface {
@@ -119,6 +134,8 @@ func (r *FederationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // +kubebuilder:rbac:groups=opg.ewbi.katalis.com,resources=federations/status,verbs=get;update;patch,namespace=foo
 // +kubebuilder:rbac:groups=opg.ewbi.katalis.com,resources=federations/finalizers,verbs=update,namespace=foo
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch,namespace=foo
+// +kubebuilder:rbac:groups="",resources=resourcequotas,verbs=get;list;watch;create;update;patch;delete,namespace=foo
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch,namespace=foo
 
 func (r *FederationReconciler) Reconcile(
 	ctx context.Context,
@@ -210,7 +227,7 @@ func (r *FederationReconciler) Reconcile(
 		}
 		log.Info(">>> [Federation][POLICY] Updating FederationContextId policy.", "name", fed.Name, "namespace", fed.Namespace, "role", role, "policyName", policyName)
 		policyHandler := &policy.FederationReconciler{Client: r.Client, Scheme: r.Scheme}
-		if err := policyHandler.FederationContextIdPolicy(ctx, role, policyName, action, fed.Status.FederationContextId); err != nil {
+		if err := policyHandler.FederationContextIdPolicy(ctx, fed.Namespace, role, policyName, action, fed.Status.FederationContextId); err != nil {
 			log.Error(err, ">>> [Federation][POLICY] Error updating FederationContextId policy.", "name", fed.Name, "namespace", fed.Namespace, "role", role, "policyName", policyName)
 			return err
 		}
@@ -238,6 +255,12 @@ func (r *FederationReconciler) Reconcile(
 			log.Error(err, ">>> [Federation] Error updating FederationContextId policy during deletion.", "name", fed.Name, "namespace", fed.Namespace)
 			return ctrl.Result{}, err
 		}
+		if !isGuest {
+			if govErr := r.syncGovernance(ctx, &fed); govErr != nil {
+				log.Error(govErr, ">>> [Federation][Governance] Error cleaning up partner namespace governance.", "name", fed.Name, "namespace", fed.Namespace)
+				return ctrl.Result{}, govErr
+			}
+		}
 		if controllerutil.RemoveFinalizer(&fed, v1beta1.FederationFinalizer) {
 			log.Info(">>> [Federation] Removed basic finalizer for Federation, exiting...", "name", fed.Name, "namespace", fed.Namespace)
 
@@ -257,10 +280,26 @@ func (r *FederationReconciler) Reconcile(
 	}
 
 	// Policy management for federation context ID
-	if fed.Status.FederationContextId != "" && fed.Annotations[v1beta1.FederationPolicyAnnotation] == "not-set" {
+	if fed.Status.State != v1beta1.FederationStateFailed && fed.Status.FederationContextId != "" && fed.Annotations[v1beta1.FederationPolicyAnnotation] == "not-set" {
+		if !isGuest {
+			rejected, colErr := r.rejectIfHostFederationCollides(ctx, &fed, fed.Status.FederationContextId)
+			if colErr != nil {
+				log.Error(colErr, ">>> [Federation][Security] Failed to verify Host federation uniqueness.", "name", fed.Name, "namespace", fed.Namespace)
+				return ctrl.Result{}, colErr
+			}
+			if rejected {
+				return ctrl.Result{}, nil
+			}
+		}
 		if err := policy("add"); err != nil {
 			log.Error(err, ">>> [Federation] Error updating FederationContextId policy.", "name", fed.Name, "namespace", fed.Namespace)
 			return ctrl.Result{}, err
+		}
+		if !isGuest {
+			if govErr := r.syncGovernance(ctx, &fed); govErr != nil {
+				log.Error(govErr, ">>> [Federation][Governance] Error reconciling partner namespace governance.", "name", fed.Name, "namespace", fed.Namespace)
+				return ctrl.Result{}, govErr
+			}
 		}
 		fed.Annotations[v1beta1.FederationPolicyAnnotation] = "set"
 		return ctrl.Result{}, nil
@@ -278,7 +317,16 @@ func (r *FederationReconciler) Reconcile(
 	if !isGuest {
 		// Host federation handling
 		if isNewFed {
-			fed.Status.FederationContextId = uuid.CreateFederationContextId(fed.Spec.FederationData.OrigOPFederationId, fed.Spec.FederationData.InitialDate, fed.Spec.FederationData.OrigOPCountryCode)
+			candidateContextId := uuid.CreateFederationContextId(fed.Spec.FederationData.OrigOPFederationId, fed.Spec.FederationData.InitialDate, fed.Spec.FederationData.OrigOPCountryCode)
+			rejected, colErr := r.rejectIfHostFederationCollides(ctx, &fed, candidateContextId)
+			if colErr != nil {
+				log.Error(colErr, ">>> [Federation][Security] Failed to verify Host federation uniqueness.", "name", fed.Name, "namespace", fed.Namespace)
+				return ctrl.Result{}, colErr
+			}
+			if rejected {
+				return ctrl.Result{}, nil
+			}
+			fed.Status.FederationContextId = candidateContextId
 			fed.Labels[v1beta1.ResourceIdLabel] = "fed-" + uuid.V5(fed.Spec.FederationData.OrigOPFederationId+fed.Spec.FederationData.OrigOPCountryCode)
 			// If the federation is new, we set the initial state to "AVAILABLE" and set the expiry and renewal dates based on the initial date provided in the spec. We also set the policy label to "false" to indicate that the policy has not been created yet.
 			if fed.Status.FederationExpiryDate.IsZero() {
@@ -289,7 +337,14 @@ func (r *FederationReconciler) Reconcile(
 				fed.Status.FederationRenewalDate = metav1.NewTime(fed.Spec.FederationData.InitialDate.Add(23 * time.Hour))
 			}
 			fed.Status.State = v1beta1.FederationStateAvailable
+			if govErr := r.syncGovernance(ctx, &fed); govErr != nil {
+				log.Error(govErr, ">>> [Federation][Governance] Error reconciling partner namespace governance.", "name", fed.Name, "namespace", fed.Namespace)
+				return ctrl.Result{}, govErr
+			}
 		} else {
+			if fed.Status.State == v1beta1.FederationStateFailed {
+				return ctrl.Result{}, nil
+			}
 			result, stop := r.federationExpiry(&fed)
 			if stop {
 				return result, nil
@@ -409,6 +464,68 @@ func (r *FederationReconciler) resourcesDependOnFederation(ctx context.Context, 
 			if fedContextId == federationContextId {
 				return true, nil
 			}
+		}
+	}
+	return false, nil
+}
+
+// rejectIfHostFederationCollides prevents a Host Federation from claiming a federationContextId
+// or (origOPFederationId, origOPCountryCode) pair already registered by another active Host Federation.
+func (r *FederationReconciler) rejectIfHostFederationCollides(
+	ctx context.Context,
+	fed *v1beta1.Federation,
+	candidateContextId string,
+) (bool, error) {
+	log := ctrl.Log
+	var fedList v1beta1.FederationList
+	var listOpts []client.ListOption
+	if !options.IsClusterWide() {
+		listOpts = append(listOpts, client.InNamespace(fed.Namespace))
+	}
+	if err := r.List(ctx, &fedList, listOpts...); err != nil {
+		return false, err
+	}
+
+	origPartnerID := fed.Spec.FederationData.OrigOPFederationId
+	origCountry := fed.Spec.FederationData.OrigOPCountryCode
+
+	for i := range fedList.Items {
+		other := &fedList.Items[i]
+		if other.Namespace == fed.Namespace && other.Name == fed.Name {
+			continue
+		}
+		if other.Spec.FederationData == nil || other.Spec.FederationData.RelationType != string(v1beta1.FederationRelationHost) {
+			continue
+		}
+		if other.Status.State == v1beta1.FederationStateFailed {
+			continue
+		}
+
+		sameContextID := candidateContextId != "" && other.Status.FederationContextId == candidateContextId
+		samePartnerCrossNS := other.Namespace != fed.Namespace &&
+			origPartnerID != "" &&
+			other.Spec.FederationData.OrigOPFederationId == origPartnerID &&
+			other.Spec.FederationData.OrigOPCountryCode == origCountry
+
+		if sameContextID || samePartnerCrossNS {
+			log.Error(
+				fmt.Errorf("federation identity or context collision"),
+				">>> [Federation][Security] Rejected Host Federation colliding with an existing active federation",
+				"name", fed.Name,
+				"namespace", fed.Namespace,
+				"collidingName", other.Name,
+				"collidingNamespace", other.Namespace,
+				"candidateContextId", candidateContextId,
+				"origOPFederationId", origPartnerID,
+			)
+			fed.Status.FederationContextId = ""
+			fed.Status.State = v1beta1.FederationStateFailed
+			fed.Annotations[v1beta1.FederationPolicyAnnotation] = "rejected"
+			if r.Recorder != nil {
+				r.Recorder.Eventf(fed, corev1.EventTypeWarning, "FederationCollision",
+					"Rejected colliding Host Federation (origOPFederationId=%q, candidateContextId=%q)", origPartnerID, candidateContextId)
+			}
+			return true, nil
 		}
 	}
 	return false, nil
