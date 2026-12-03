@@ -1,4 +1,3 @@
-{{- if .Values.rbac.enable }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -122,4 +121,3 @@ spec:
 {{- else }}
   matchResources: {}
 {{- end }}
-{{- end -}}

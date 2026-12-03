@@ -91,6 +91,100 @@ lint: golangci-lint ## Run golangci-lint linter
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 	$(GOLANGCI_LINT) run --fix
 
+##@ E2E workflows (local)
+
+# Run the GitHub e2e workflows locally with act (https://nektosact.com).
+# Requirements on the host: docker and act. Each workflow creates the kind clusters
+# partnerop/originatingop and a local registry on the host docker daemon, so the
+# workflows are run one at a time. GITHUB_TOKEN is only needed to fetch private Go
+# modules (e.g. GITHUB_TOKEN=$(gh auth token) make e2e-rest-local).
+ACT ?= act
+ACT_IMAGE ?= catthehacker/ubuntu:act-latest
+ACT_EVENT ?= workflow_dispatch
+ACT_FLAGS ?= -P ubuntu-latest=$(ACT_IMAGE) --container-options "--privileged" --network host --pull=false
+
+.PHONY: act-check
+act-check: ## Check that act and docker are available and pull the act runner image if missing
+	@command -v $(ACT) >/dev/null 2>&1 || { echo "act is not installed: see https://nektosact.com/installation/"; exit 1; }
+	@docker info >/dev/null 2>&1 || { echo "docker is not reachable"; exit 1; }
+	@docker image inspect $(ACT_IMAGE) >/dev/null 2>&1 || { \
+		echo "Pulling the act runner image $(ACT_IMAGE) (first run only, ~1.5 GB)..."; \
+		docker pull $(ACT_IMAGE); \
+	}
+
+.PHONY: e2e-local-clean
+e2e-local-clean: ## Remove leftovers of previous local e2e runs (kind clusters, local registry, act containers)
+	@echo "==> Removing kind clusters partnerop and originatingop"
+	@for c in partnerop originatingop; do \
+		if command -v kind >/dev/null 2>&1; then kind delete cluster --name $$c >/dev/null 2>&1 || true; fi; \
+		docker rm -f $$c-control-plane >/dev/null 2>&1 || true; \
+	done
+	@echo "==> Removing the local registry kind-registry"
+	@docker rm -f kind-registry >/dev/null 2>&1 || true
+	@echo "==> Removing leftover act runner containers"
+	@ids=$$(docker ps -aq --filter "name=^act-"); \
+		if [ -n "$$ids" ]; then docker rm -f $$ids >/dev/null; echo "    removed: $$(echo $$ids | wc -w) container(s)"; else echo "    none"; fi
+	@echo "==> Remaining kind/act containers (should be empty):"
+	@docker ps -a --format '    {{.Names}}' | grep -E 'control-plane|^    act-|kind-registry' || echo "    none"
+	@if [ -r /proc/sys/fs/inotify/max_user_instances ] && [ "$$(cat /proc/sys/fs/inotify/max_user_instances)" -lt 8192 ]; then \
+		echo ""; \
+		echo "WARNING: inotify limits are low on this host, kind clusters may fail to start. Run:"; \
+		echo "  sudo sysctl -w fs.inotify.max_user_instances=8192 fs.inotify.max_user_watches=1048576"; \
+	fi
+
+# One workflow per technology and install mode (.github/workflows/e2e-federation-<name>.yml):
+#   k8s, rest        namespaced   (clusterWide=false)
+#   k8s-cw, rest-cw  cluster-wide (clusterWide=true)
+# Each one has its own target, e2e-<name>-local. They all use the same kind cluster names, so they are
+# run one at a time. The log of each run is saved in $(E2E_LOG_DIR)/e2e-<name>.log.
+E2E_WORKFLOWS ?= k8s rest k8s-cw rest-cw
+E2E_LOG_DIR ?= $(LOCALBIN)/e2e-logs
+
+# act_e2e <name>: run .github/workflows/e2e-federation-<name>.yml with act
+define act_e2e
+	@mkdir -p $(E2E_LOG_DIR)
+	@echo "==> e2e $(1): .github/workflows/e2e-federation-$(1).yml, log in $(E2E_LOG_DIR)/e2e-$(1).log"
+	$(ACT) $(ACT_EVENT) -W .github/workflows/e2e-federation-$(1).yml $(ACT_FLAGS) \
+		-s GITHUB_TOKEN="$${GITHUB_TOKEN:-}" 2>&1 | tee $(E2E_LOG_DIR)/e2e-$(1).log
+endef
+
+.PHONY: e2e-k8s-local
+e2e-k8s-local: act-check e2e-local-clean ## Run e2e-federation-k8s.yml locally (K8s, namespaced)
+	$(call act_e2e,k8s)
+
+.PHONY: e2e-rest-local
+e2e-rest-local: act-check e2e-local-clean ## Run e2e-federation-rest.yml locally (REST, namespaced)
+	$(call act_e2e,rest)
+
+.PHONY: e2e-k8s-cw-local
+e2e-k8s-cw-local: act-check e2e-local-clean ## Run e2e-federation-k8s-cw.yml locally (K8s, cluster-wide)
+	$(call act_e2e,k8s-cw)
+
+.PHONY: e2e-rest-cw-local
+e2e-rest-cw-local: act-check e2e-local-clean ## Run e2e-federation-rest-cw.yml locally (REST, cluster-wide)
+	$(call act_e2e,rest-cw)
+
+.PHONY: e2e-namespaced-local
+e2e-namespaced-local: ## Run the K8s and the REST namespaced workflows locally and print a summary
+	@$(MAKE) --no-print-directory e2e-local E2E_WORKFLOWS="k8s rest"
+
+.PHONY: e2e-cw-local
+e2e-cw-local: ## Run the K8s and the REST cluster-wide workflows locally and print a summary
+	@$(MAKE) --no-print-directory e2e-local E2E_WORKFLOWS="k8s-cw rest-cw"
+
+.PHONY: e2e-local
+e2e-local: act-check ## Run every workflow of E2E_WORKFLOWS locally, one after the other, and print a summary
+	@summary=""; rc=0; \
+	for w in $(E2E_WORKFLOWS); do \
+		if $(MAKE) --no-print-directory e2e-$$w-local; then r=PASSED; else r=FAILED; rc=1; fi; \
+		summary="$$summary$$(printf '  %-32s : %s   (log: %s)' e2e-federation-$$w.yml $$r $(E2E_LOG_DIR)/e2e-$$w.log)\n"; \
+	done; \
+	echo ""; \
+	echo "========================= E2E SUMMARY ========================="; \
+	printf "$$summary"; \
+	echo "==============================================================="; \
+	exit $$rc
+
 ##@ Build
 
 .PHONY: build
@@ -272,75 +366,77 @@ endef
 .PHONY: helm
 helm: base-chart crd-chart ## build the operator's helm chart
 
-define CLUSTER_WIDE_RBAC_SCRIPT
-set -euo pipefail
-role=dist/chart/templates/rbac/role.yaml
-binding=dist/chart/templates/rbac/role_binding.yaml
-if [ "$(grep -c '^kind: Role$' "$role")" != 1 ] || [ "$(grep -c '^rules:$' "$role")" != 2 ]; then
-  echo "error: expected one ClusterRole and one Role in $role" >&2
-  exit 1
-fi
-if ! grep -q '^kind: RoleBinding$' "$binding" || ! grep -q '^  kind: Role$' "$binding" || ! grep -q 'name: opg-ewbi-manager-rolebinding$' "$binding"; then
-  echo "error: expected the manager RoleBinding in $binding" >&2
-  exit 1
-fi
-
-awk '
-  { lines[NR] = $0 }
-  /^kind: Role$/ { role = NR }
-  END {
-    start = role
-    while (start > 1 && lines[start] != "---") start--
-    end = role
-    while (end <= NR && lines[end] != "rules:") end++
-    for (i = 1; i <= NR; i++) {
-      if (i == start) print "{{- if not .Values.clusterWide }}"
-      print lines[i]
-      if (i == end) print "{{- end }}"
-      if (lines[i] == "rules:" && i < start) {
-        print "{{- if .Values.clusterWide }}"
-        print "- apiGroups:"
-        print "  - \"\""
-        print "  resources:"
-        print "  - namespaces"
-        print "  verbs:"
-        print "  - create"
-        print "{{- end }}"
-      }
-    }
-  }
-' "$role" > "$role.tmp"
-cat "$role.tmp" > "$role"
-rm "$role.tmp"
-sed -i \
-  -e 's/^kind: RoleBinding$/kind: {{ if .Values.clusterWide }}ClusterRoleBinding{{ else }}RoleBinding{{ end }}/' \
-  -e 's/^  kind: Role$/  kind: {{ if .Values.clusterWide }}ClusterRole{{ else }}Role{{ end }}/' \
-  -e 's/name: opg-ewbi-manager-rolebinding$/name: opg-ewbi-manager-rolebinding{{ if .Values.clusterWide }}-{{ .Release.Namespace }}{{ end }}/' \
-  "$binding"
-endef
-export CLUSTER_WIDE_RBAC_SCRIPT := $(value CLUSTER_WIDE_RBAC_SCRIPT)
-
 .PHONY: base-chart
 base-chart: manifests ## build the operator's helm chart
-	kubebuilder edit  --plugins=helm/v1-alpha
-# 	fix the namespace in the role.yaml file otherwise it hardcodes the namespace to "foo"
-	sed -i 's/namespace: foo/namespace: {{ .Release.Namespace }}/g' dist/chart/templates/rbac/role.yaml
-	sed -i 's/name: opg-ewbi-manager-role$$/name: opg-ewbi-manager-role-{{ .Release.Namespace }}/' dist/chart/templates/rbac/role.yaml
-	sed -i 's/name: opg-ewbi-manager-role$$/name: opg-ewbi-manager-role-{{ .Release.Namespace }}/g' dist/chart/templates/rbac/role_binding.yaml
-	bash -c "$$CLUSTER_WIDE_RBAC_SCRIPT"
+	rm -rf dist/chart
+	kubebuilder edit --plugins=helm/v2-alpha
+	cp config/rbac/host_delete_protection_policy.yaml dist/chart/templates/rbac/
+	sed -i 's/\.Values\.rbac\.namespaced/(not .Values.clusterWide)/' \
+		dist/chart/templates/rbac/manager-role.yaml dist/chart/templates/rbac/manager-rolebinding.yaml
+	sed -i 's/(dict "suffix" "\([^"]*\)" "context" \$$)/(dict "suffix" (printf "%s-%s" "\1" $$.Release.Namespace) "context" $$)/g' \
+		dist/chart/templates/rbac/*.yaml
+	sed -i 's/^\( *\){{- toYaml .Values.manager.env | nindent 10 }}$$/&\n\1- name: CONTROLLER_CLUSTER_WIDE\n\1  value: {{ .Values.clusterWide | default false | quote }}/' \
+		dist/chart/templates/manager/manager.yaml
+	echo 'clusterWide: false' >> dist/chart/values.yaml
 	helm lint dist/chart
-
 
 chart_yaml := dist/chart/Chart.yaml
 crd_chart_yaml := dist/chart-crd/Chart.yaml
 
 .PHONY: crd-chart
 crd-chart: base-chart ## build the crd's helm chart
-	mkdir -p dist/chart-crd
-	cp -r config/crd/bases/ dist/chart-crd/templates
+	mkdir -p dist/chart-crd/templates
+	cp -r config/crd/bases dist/chart-crd/templates/
 	if [ ! -e $(crd_chart_yaml) ]; then \
 		cp -n $(chart_yaml) $(crd_chart_yaml);  \
 		sed -i'' 's/^\(name:\).*/\1 opg-ewbi-crd/' $(crd_chart_yaml);  \
 		sed -i'' 's/^\(description:\).*/\1 A Helm chart to distribute the opg-ewbi-crd/' $(crd_chart_yaml); \
 	fi
 	helm lint dist/chart-crd
+
+##@ Helm Deployment
+
+## Helm binary to use for deploying the chart
+HELM ?= helm
+## Namespace to deploy the Helm release
+HELM_NAMESPACE ?= opg-ewbi-operator-system
+## Name of the Helm release
+HELM_RELEASE ?= opg-ewbi
+## Path to the Helm chart directory
+HELM_CHART_DIR ?= dist/chart
+## Additional arguments to pass to helm commands
+HELM_EXTRA_ARGS ?=
+
+.PHONY: install-helm
+install-helm: ## Install the latest version of Helm.
+	@command -v $(HELM) >/dev/null 2>&1 || { \
+		echo "Installing Helm..." && \
+		curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4 | bash; \
+	}
+
+.PHONY: helm-deploy
+helm-deploy: install-helm ## Deploy manager to the K8s cluster via Helm. Specify an image with IMG.
+	$(HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART_DIR) \
+		--namespace $(HELM_NAMESPACE) \
+		--create-namespace \
+		--set manager.image.repository=$${IMG%:*} \
+		--set manager.image.tag=$${IMG##*:} \
+		--wait \
+		--timeout 5m \
+		$(HELM_EXTRA_ARGS)
+
+.PHONY: helm-uninstall
+helm-uninstall: ## Uninstall the Helm release from the K8s cluster.
+	$(HELM) uninstall $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
+
+.PHONY: helm-status
+helm-status: ## Show Helm release status.
+	$(HELM) status $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
+
+.PHONY: helm-history
+helm-history: ## Show Helm release history.
+	$(HELM) history $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
+
+.PHONY: helm-rollback
+helm-rollback: ## Rollback to previous Helm release.
+	$(HELM) rollback $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
