@@ -33,6 +33,30 @@ spec:
         !(has(object.spec) && has(object.spec.relationType) && object.spec.relationType == 'HOST') ||
         (has(object.spec.federationContextId) && size(object.spec.federationContextId) > 0 && has(namespaceObject.metadata.annotations) && 'katalis.com/allowed-host-federation-contexts' in namespaceObject.metadata.annotations && object.spec.federationContextId in namespaceObject.metadata.annotations['katalis.com/allowed-host-federation-contexts'].split(','))
       message: "federationContextId is not authorized for HOST resources in this namespace"
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        !(request.resource.resource in ['applicationdeployments', 'artefacts']) ||
+        !(
+          (has(object.spec) && has(object.spec.relationType) && object.spec.relationType == 'HOST') ||
+          (has(oldObject.spec) && has(oldObject.spec.relationType) && oldObject.spec.relationType == 'HOST')
+        ) ||
+        (has(oldObject.spec) && object.spec == oldObject.spec)
+      message: "HOST ApplicationDeployment and Artefact specs are immutable after creation"
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        request.resource.resource != 'federations' ||
+        !(
+          (has(object.spec.federationData) && has(object.spec.federationData.relationType) && object.spec.federationData.relationType == 'HOST') ||
+          (has(oldObject.spec) && has(oldObject.spec.federationData) && has(oldObject.spec.federationData.relationType) && oldObject.spec.federationData.relationType == 'HOST')
+        ) ||
+        (
+          has(object.spec.federationData) && has(oldObject.spec) && has(oldObject.spec.federationData) &&
+          (has(object.spec.federationData.relationType) ? object.spec.federationData.relationType : '') == (has(oldObject.spec.federationData.relationType) ? oldObject.spec.federationData.relationType : '') &&
+          (has(object.spec.federationData.origOPFederationId) ? object.spec.federationData.origOPFederationId : '') == (has(oldObject.spec.federationData.origOPFederationId) ? oldObject.spec.federationData.origOPFederationId : '') &&
+          (has(object.spec.federationData.origOPCountryCode) ? object.spec.federationData.origOPCountryCode : '') == (has(oldObject.spec.federationData.origOPCountryCode) ? oldObject.spec.federationData.origOPCountryCode : '') &&
+          (has(object.spec.federationData.initialDate) ? object.spec.federationData.initialDate : '') == (has(oldObject.spec.federationData.initialDate) ? oldObject.spec.federationData.initialDate : '')
+        )
+      message: "HOST Federation identity fields are immutable after creation"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

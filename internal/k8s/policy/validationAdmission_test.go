@@ -147,6 +147,7 @@ func compileCELExpressions(t *testing.T, validations []admissionregistrationv1.V
 
 	env, err := cel.NewEnv(
 		cel.Variable("object", cel.DynType),
+		cel.Variable("oldObject", cel.DynType),
 		cel.Variable("namespaceObject", cel.DynType),
 		cel.Variable("request", cel.DynType),
 		ext.Strings(),
@@ -166,6 +167,11 @@ func compileCELExpressions(t *testing.T, validations []admissionregistrationv1.V
 
 func evaluatePolicy(t *testing.T, programs []cel.Program, resourceName string, object map[string]any, nsAnnotations map[string]string) bool {
 	t.Helper()
+	return evaluatePolicyOp(t, programs, "CREATE", resourceName, object, nil, nsAnnotations)
+}
+
+func evaluatePolicyOp(t *testing.T, programs []cel.Program, operation, resourceName string, object, oldObject map[string]any, nsAnnotations map[string]string) bool {
+	t.Helper()
 
 	nsMeta := map[string]any{}
 	if nsAnnotations != nil {
@@ -174,12 +180,13 @@ func evaluatePolicy(t *testing.T, programs []cel.Program, resourceName string, o
 
 	vars := map[string]any{
 		"request": map[string]any{
-			"operation": "CREATE",
+			"operation": operation,
 			"resource": map[string]any{
 				"resource": resourceName,
 			},
 		},
-		"object": object,
+		"object":    object,
+		"oldObject": oldObject,
 		"namespaceObject": map[string]any{
 			"metadata": nsMeta,
 		},
@@ -294,5 +301,132 @@ func TestStaticYAMLPolicies_CELEvaluation(t *testing.T) {
 		assert.False(t, evaluatePolicy(t, hostPrograms, "federations", fedImpersonator, map[string]string{
 			AllowedPartnerIDsAnnotation: "partner-b",
 		}))
+	})
+
+	t.Run("HOST policy blocks silent spec enlargement on UPDATE for ApplicationDeployment and Artefact while allowing metadata updates", func(t *testing.T) {
+		nsAnn := map[string]string{
+			AllowedHostContextsAnnotation: "ctx-host-a",
+		}
+		oldDeploy := map[string]any{
+			"metadata": map[string]any{"name": "dep-1"},
+			"spec": map[string]any{
+				"relationType":        "HOST",
+				"federationContextId": "ctx-host-a",
+				"zoneId":              "zone-milano",
+				"appDetails": map[string]any{
+					"zoneInfo": map[string]any{"flavourId": "small"},
+				},
+			},
+		}
+		sameSpecMetadataUpdate := map[string]any{
+			"metadata": map[string]any{
+				"name":       "dep-1",
+				"finalizers": []any{"katalis.com/applicationdeployment.opg.ewbi.finalizer"},
+			},
+			"spec": map[string]any{
+				"relationType":        "HOST",
+				"federationContextId": "ctx-host-a",
+				"zoneId":              "zone-milano",
+				"appDetails": map[string]any{
+					"zoneInfo": map[string]any{"flavourId": "small"},
+				},
+			},
+		}
+		enlargedFlavourUpdate := map[string]any{
+			"metadata": map[string]any{"name": "dep-1"},
+			"spec": map[string]any{
+				"relationType":        "HOST",
+				"federationContextId": "ctx-host-a",
+				"zoneId":              "zone-milano",
+				"appDetails": map[string]any{
+					"zoneInfo": map[string]any{"flavourId": "xlarge"},
+				},
+			},
+		}
+		roleSwitchUpdate := map[string]any{
+			"metadata": map[string]any{"name": "dep-1"},
+			"spec": map[string]any{
+				"relationType":        "GUEST",
+				"federationContextId": "ctx-host-a",
+				"zoneId":              "zone-milano",
+			},
+		}
+
+		assert.True(t, evaluatePolicyOp(t, hostPrograms, "UPDATE", "applicationdeployments", sameSpecMetadataUpdate, oldDeploy, nsAnn))
+		assert.False(t, evaluatePolicyOp(t, hostPrograms, "UPDATE", "applicationdeployments", enlargedFlavourUpdate, oldDeploy, nsAnn))
+		assert.False(t, evaluatePolicyOp(t, hostPrograms, "UPDATE", "applicationdeployments", roleSwitchUpdate, oldDeploy, nsAnn))
+
+		oldArtefact := map[string]any{
+			"spec": map[string]any{
+				"relationType":        "HOST",
+				"federationContextId": "ctx-host-a",
+				"artefactId":          "art-1",
+				"numOfInstances":      1,
+			},
+		}
+		mutatedArtefact := map[string]any{
+			"spec": map[string]any{
+				"relationType":        "HOST",
+				"federationContextId": "ctx-host-a",
+				"artefactId":          "art-1",
+				"numOfInstances":      16,
+			},
+		}
+		assert.True(t, evaluatePolicyOp(t, hostPrograms, "UPDATE", "artefacts", oldArtefact, oldArtefact, nsAnn))
+		assert.False(t, evaluatePolicyOp(t, hostPrograms, "UPDATE", "artefacts", mutatedArtefact, oldArtefact, nsAnn))
+	})
+
+	t.Run("HOST Federation policy keeps identity fields immutable on UPDATE while allowing network code updates", func(t *testing.T) {
+		nsAnn := map[string]string{
+			AllowedPartnerIDsAnnotation: "partner-a",
+		}
+		oldFed := map[string]any{
+			"spec": map[string]any{
+				"fixedNetworkIds": []any{"net-1"},
+				"federationData": map[string]any{
+					"relationType":       "HOST",
+					"origOPFederationId": "partner-a",
+					"origOPCountryCode":  "IT",
+					"initialDate":        "2026-11-30T10:00:00Z",
+				},
+			},
+		}
+		validNetworkPatch := map[string]any{
+			"spec": map[string]any{
+				"fixedNetworkIds": []any{"net-1", "net-2"},
+				"federationData": map[string]any{
+					"relationType":       "HOST",
+					"origOPFederationId": "partner-a",
+					"origOPCountryCode":  "IT",
+					"initialDate":        "2026-11-30T10:00:00Z",
+				},
+			},
+		}
+		mutatedDate := map[string]any{
+			"spec": map[string]any{
+				"fixedNetworkIds": []any{"net-1"},
+				"federationData": map[string]any{
+					"relationType":       "HOST",
+					"origOPFederationId": "partner-a",
+					"origOPCountryCode":  "IT",
+					"initialDate":        "2026-12-01T10:00:00Z",
+				},
+			},
+		}
+		mutatedCountry := map[string]any{
+			"spec": map[string]any{
+				"fixedNetworkIds": []any{"net-1"},
+				"federationData": map[string]any{
+					"relationType":       "HOST",
+					"origOPFederationId": "partner-a",
+					"origOPCountryCode":  "FR",
+					"initialDate":        "2026-11-30T10:00:00Z",
+				},
+			},
+		}
+
+		assert.True(t, evaluatePolicyOp(t, hostPrograms, "UPDATE", "federations", validNetworkPatch, oldFed, nsAnn))
+		assert.False(t, evaluatePolicyOp(t, hostPrograms, "UPDATE", "federations", mutatedDate, oldFed, nsAnn))
+		assert.False(t, evaluatePolicyOp(t, hostPrograms, "UPDATE", "federations", mutatedCountry, oldFed, nsAnn))
 	})
 }

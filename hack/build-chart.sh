@@ -270,6 +270,11 @@ tenantGovernance:
     memory: "8Gi"
     pods: "50"
 
+# [HOST DELETE PROTECTION]: Identities excluded from the HOST delete-protection ValidatingAdmissionPolicy
+# (defaults to system:serviceaccount:host:guest-sa when empty; set to OIDC subjects when using OIDC auth).
+hostDeleteProtection:
+  allowedUsers: []
+
 clusterWide: false
 EOF
 
