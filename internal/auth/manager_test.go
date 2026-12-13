@@ -468,3 +468,42 @@ func TestIsOidcConfigured(t *testing.T) {
 		assert.False(t, isOidc)
 	})
 }
+
+func TestExtractOidcClusterConfig_FederatedTokenFile(t *testing.T) {
+	const federatedKubeconfig = `
+apiVersion: v1
+clusters:
+- cluster:
+    server: https://host-k8s:6443
+    certificate-authority-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCg==
+  name: host-cluster
+contexts:
+- context:
+    cluster: host-cluster
+    user: oidc-federated-user
+  name: host-context
+current-context: host-context
+kind: Config
+users:
+- name: oidc-federated-user
+  user:
+    auth-provider:
+      name: oidc
+      config:
+        idp-issuer-url: https://keycloak.example.com/realms/host
+        client-id: guest-operator-federated
+        client-assertion-token-file: /var/run/secrets/federation/token
+        audience: https://keycloak.example.com/realms/host
+`
+
+	cfg, err := ExtractOidcClusterConfig(context.Background(), nil, "katalis-system", []byte(federatedKubeconfig), "host-context", "")
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+
+	assert.Equal(t, "https://host-k8s:6443", cfg.HostApiServerUrl)
+	assert.Equal(t, "https://keycloak.example.com/realms/host/protocol/openid-connect/token", cfg.TokenRequestOpts.TokenURL)
+	assert.Equal(t, "guest-operator-federated", cfg.TokenRequestOpts.ClientID)
+	assert.Empty(t, cfg.TokenRequestOpts.ClientSecret)
+	assert.Equal(t, "/var/run/secrets/federation/token", cfg.TokenRequestOpts.ClientAssertionTokenFile)
+	assert.Equal(t, "https://keycloak.example.com/realms/host", cfg.TokenRequestOpts.Audience)
+}

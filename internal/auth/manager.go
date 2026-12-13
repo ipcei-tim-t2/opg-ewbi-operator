@@ -293,35 +293,46 @@ func ExtractOidcClusterConfig(
 		return nil, fmt.Errorf("kubeconfig OIDC auth-provider requires client-id")
 	}
 
-	// 6. Resolve Client Secret
-	clientSecret := authCfg["client-secret"]
-	if clientSecret == "" {
-		secretRef := authCfg["client-secret-name"]
-		if secretRef == "" {
-			secretRef = authCfg["client-secret-ref"]
-		}
-		if secretRef != "" && localClient != nil {
-			secretKey := authCfg["client-secret-key"]
-			if secretKey == "" {
-				secretKey = "client-secret"
-			}
-			resolved, err := ResolveSecretKey(ctx, localClient, namespace, corev1.SecretKeySelector{
-				LocalObjectReference: corev1.LocalObjectReference{Name: secretRef},
-				Key:                  secretKey,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("failed to resolve client-secret from referenced secret %s/%s: %w", namespace, secretRef, err)
-			}
-			clientSecret = resolved
-		} else if parentSecretName != "" && localClient != nil {
-			secretBytes, err := ResolveSecretBytes(ctx, localClient, namespace, parentSecretName, "client-secret")
-			if err == nil && len(secretBytes) > 0 {
-				clientSecret = string(secretBytes)
-			}
-		}
+	// 6. Resolve RFC 7523 Projected ServiceAccount Token File OR Client Secret
+	clientAssertionTokenFile := authCfg["client-assertion-token-file"]
+	if clientAssertionTokenFile == "" {
+		clientAssertionTokenFile = authCfg["token-file"]
 	}
-	if clientSecret == "" {
-		return nil, fmt.Errorf("kubeconfig OIDC auth-provider requires client-secret (or client-secret-name reference)")
+	if clientAssertionTokenFile == "" {
+		clientAssertionTokenFile = authCfg["projected-token-file"]
+	}
+
+	var clientSecret string
+	if clientAssertionTokenFile == "" {
+		clientSecret = authCfg["client-secret"]
+		if clientSecret == "" {
+			secretRef := authCfg["client-secret-name"]
+			if secretRef == "" {
+				secretRef = authCfg["client-secret-ref"]
+			}
+			if secretRef != "" && localClient != nil {
+				secretKey := authCfg["client-secret-key"]
+				if secretKey == "" {
+					secretKey = "client-secret"
+				}
+				resolved, err := ResolveSecretKey(ctx, localClient, namespace, corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: secretRef},
+					Key:                  secretKey,
+				})
+				if err != nil {
+					return nil, fmt.Errorf("failed to resolve client-secret from referenced secret %s/%s: %w", namespace, secretRef, err)
+				}
+				clientSecret = resolved
+			} else if parentSecretName != "" && localClient != nil {
+				secretBytes, err := ResolveSecretBytes(ctx, localClient, namespace, parentSecretName, "client-secret")
+				if err == nil && len(secretBytes) > 0 {
+					clientSecret = string(secretBytes)
+				}
+			}
+		}
+		if clientSecret == "" {
+			return nil, fmt.Errorf("kubeconfig OIDC auth-provider requires client-secret (or client-secret-name reference) or client-assertion-token-file")
+		}
 	}
 
 	// 7. Resolve Audience and Scopes
@@ -364,11 +375,12 @@ func ExtractOidcClusterConfig(
 		CAData:                caData,
 		InsecureSkipTLSVerify: clusterObj.InsecureSkipTLSVerify,
 		TokenRequestOpts: TokenRequestOptions{
-			TokenURL:     tokenURL,
-			ClientID:     clientID,
-			ClientSecret: clientSecret,
-			Audience:     audience,
-			Scopes:       scopes,
+			TokenURL:                 tokenURL,
+			ClientID:                 clientID,
+			ClientSecret:             clientSecret,
+			ClientAssertionTokenFile: clientAssertionTokenFile,
+			Audience:                 audience,
+			Scopes:                   scopes,
 		},
 	}, nil
 }

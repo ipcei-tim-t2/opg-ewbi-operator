@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -33,15 +34,20 @@ const (
 	DefaultRefreshFactor = 0.8
 	// DefaultHTTPTimeout is the default timeout for OIDC token HTTP requests.
 	DefaultHTTPTimeout = 15 * time.Second
+	// ClientAssertionTypeJWTBearer is the RFC 7523 client assertion type used for Federated Client Authentication (e.g. Keycloak 26+ federated-jwt).
+	ClientAssertionTypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 )
 
-// TokenRequestOptions specifies the parameters needed to execute a Client Credentials Grant.
+// TokenRequestOptions specifies the parameters needed to execute a Client Credentials Grant
+// using either a shared ClientSecret or RFC 7523 Federated Client Authentication (ClientAssertion / ClientAssertionTokenFile).
 type TokenRequestOptions struct {
-	TokenURL     string
-	ClientID     string
-	ClientSecret string
-	Audience     string
-	Scopes       []string
+	TokenURL                 string
+	ClientID                 string
+	ClientSecret             string
+	ClientAssertion          string
+	ClientAssertionTokenFile string
+	Audience                 string
+	Scopes                   []string
 }
 
 // TokenResponse represents the parsed OAuth2/OIDC token response from the Identity Provider.
@@ -88,21 +94,46 @@ func NewHTTPTokenClient(httpClient *http.Client) *HTTPTokenClient {
 }
 
 // RequestToken executes a POST request against the IdP token endpoint using the Client Credentials grant.
+// When ClientAssertionTokenFile or ClientAssertion is configured, it uses RFC 7523 JWT client authentication
+// (reading the projected ServiceAccount token fresh from disk on every call to pick up kubelet rotations).
+// Otherwise, it falls back to standard client_id + client_secret authentication.
 func (c *HTTPTokenClient) RequestToken(ctx context.Context, opts TokenRequestOptions) (*TokenResponse, error) {
 	if opts.TokenURL == "" {
 		return nil, fmt.Errorf("tokenUrl cannot be empty")
 	}
-	if opts.ClientID == "" {
-		return nil, fmt.Errorf("clientId cannot be empty")
-	}
-	if opts.ClientSecret == "" {
-		return nil, fmt.Errorf("clientSecret cannot be empty")
-	}
 
 	form := url.Values{}
 	form.Set("grant_type", "client_credentials")
-	form.Set("client_id", opts.ClientID)
-	form.Set("client_secret", opts.ClientSecret)
+
+	// Resolve RFC 7523 federated client assertion if configured (takes precedence over client_secret).
+	assertion := strings.TrimSpace(opts.ClientAssertion)
+	if opts.ClientAssertionTokenFile != "" {
+		raw, err := os.ReadFile(opts.ClientAssertionTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read client assertion token file %q: %w", opts.ClientAssertionTokenFile, err)
+		}
+		assertion = strings.TrimSpace(string(raw))
+		if assertion == "" {
+			return nil, fmt.Errorf("client assertion token file %q is empty", opts.ClientAssertionTokenFile)
+		}
+	}
+
+	if assertion != "" {
+		if opts.ClientID != "" {
+			form.Set("client_id", opts.ClientID)
+		}
+		form.Set("client_assertion_type", ClientAssertionTypeJWTBearer)
+		form.Set("client_assertion", assertion)
+	} else {
+		if opts.ClientID == "" {
+			return nil, fmt.Errorf("clientId cannot be empty")
+		}
+		if opts.ClientSecret == "" {
+			return nil, fmt.Errorf("clientSecret or clientAssertionTokenFile must be provided")
+		}
+		form.Set("client_id", opts.ClientID)
+		form.Set("client_secret", opts.ClientSecret)
+	}
 
 	if opts.Audience != "" {
 		form.Set("audience", opts.Audience)

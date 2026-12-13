@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -144,7 +146,78 @@ func TestRequestToken(t *testing.T) {
 			ClientID: "client",
 		})
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "clientSecret cannot be empty")
+		assert.Contains(t, err.Error(), "clientSecret or clientAssertionTokenFile must be provided")
+	})
+
+	t.Run("Authenticates via RFC 7523 projected ServiceAccount token file and picks up kubelet rotation", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		tokenFile := filepath.Join(tmpDir, "token")
+		require.NoError(t, os.WriteFile(tokenFile, []byte("projected-sa-jwt-v1\n"), 0o600))
+
+		var receivedAssertionType, receivedAssertion, receivedClientSecret, receivedClientID string
+		mockTransport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			require.NoError(t, r.ParseForm())
+			receivedAssertionType = r.FormValue("client_assertion_type")
+			receivedAssertion = r.FormValue("client_assertion")
+			receivedClientSecret = r.FormValue("client_secret")
+			receivedClientID = r.FormValue("client_id")
+
+			body, _ := json.Marshal(map[string]any{
+				"access_token": "host-jwt-for-" + receivedAssertion,
+				"token_type":   "Bearer",
+				"expires_in":   300,
+			})
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader(body)),
+			}, nil
+		})
+
+		client := NewHTTPTokenClient(&http.Client{Transport: mockTransport})
+		opts := TokenRequestOptions{
+			TokenURL:                 "http://keycloak.test/realms/host/protocol/openid-connect/token",
+			ClientID:                 "guest-operator-federated",
+			ClientAssertionTokenFile: tokenFile,
+		}
+
+		// First exchange reads v1 token
+		resp1, err := client.RequestToken(context.Background(), opts)
+		require.NoError(t, err)
+		assert.Equal(t, ClientAssertionTypeJWTBearer, receivedAssertionType)
+		assert.Equal(t, "projected-sa-jwt-v1", receivedAssertion)
+		assert.Empty(t, receivedClientSecret)
+		assert.Equal(t, "guest-operator-federated", receivedClientID)
+		assert.Equal(t, "host-jwt-for-projected-sa-jwt-v1", resp1.AccessToken)
+
+		// Simulate kubelet rotating the projected ServiceAccount token on disk
+		require.NoError(t, os.WriteFile(tokenFile, []byte("projected-sa-jwt-v2\n"), 0o600))
+
+		// Second exchange reads v2 token automatically without restart
+		resp2, err := client.RequestToken(context.Background(), opts)
+		require.NoError(t, err)
+		assert.Equal(t, "projected-sa-jwt-v2", receivedAssertion)
+		assert.Equal(t, "host-jwt-for-projected-sa-jwt-v2", resp2.AccessToken)
+	})
+
+	t.Run("Fails when client assertion token file is missing or empty", func(t *testing.T) {
+		client := NewHTTPTokenClient(nil)
+
+		_, err := client.RequestToken(context.Background(), TokenRequestOptions{
+			TokenURL:                 "http://idp.local/token",
+			ClientAssertionTokenFile: "/nonexistent/path/to/token",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to read client assertion token file")
+
+		emptyFile := filepath.Join(t.TempDir(), "empty-token")
+		require.NoError(t, os.WriteFile(emptyFile, []byte("   \n"), 0o600))
+		_, err = client.RequestToken(context.Background(), TokenRequestOptions{
+			TokenURL:                 "http://idp.local/token",
+			ClientAssertionTokenFile: emptyFile,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is empty")
 	})
 }
 
