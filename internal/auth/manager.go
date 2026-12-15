@@ -147,6 +147,12 @@ func (m *TokenManager) GetToken(ctx context.Context, localClient client.Client, 
 
 	resp, err := m.client.RequestToken(ctx, reqOpts)
 	if err != nil {
+		// Graceful fallback during proactive refresh window (80%-100% TTL):
+		// if the IdP is temporarily unreachable but the cached token has not expired yet,
+		// keep serving it rather than failing immediately.
+		if cached != nil && time.Now().Before(cached.Expiry) {
+			return cached, nil
+		}
 		return nil, fmt.Errorf("failed to obtain token from IdP for federation %q: %w", cacheKey, err)
 	}
 

@@ -210,6 +210,33 @@ func TestTokenManager(t *testing.T) {
 		assert.Equal(t, 1, mockClient.callCount)
 	})
 
+	t.Run("Falls back to unexpired cached token if proactive refresh fails", func(t *testing.T) {
+		mockClient := &mockOidcClient{
+			err: assert.AnError,
+		}
+		tm := NewTokenManager(mockClient)
+
+		// Seed cache with a token past 80% TTL (triggers proactive refresh) but NOT yet expired
+		now := time.Now()
+		tm.tokens["test-ns/fed-test"] = &TokenResponse{
+			AccessToken: "still-valid-cached-token",
+			TokenType:   "Bearer",
+			ExpiresIn:   300,
+			IssuedAt:    now.Add(-260 * time.Second),
+			Expiry:      now.Add(40 * time.Second),
+		}
+
+		resp, err := tm.GetToken(ctx, fakeClient, fed)
+		require.NoError(t, err)
+		assert.Equal(t, "still-valid-cached-token", resp.AccessToken)
+		assert.Equal(t, 1, mockClient.callCount)
+
+		// Once actually expired, IdP failure must return an error
+		tm.tokens["test-ns/fed-test"].Expiry = now.Add(-1 * time.Second)
+		_, err = tm.GetToken(ctx, fakeClient, fed)
+		require.Error(t, err)
+	})
+
 	t.Run("Invalidate clears cache forcing new request", func(t *testing.T) {
 		mockClient := &mockOidcClient{
 			tokenResp: &TokenResponse{
