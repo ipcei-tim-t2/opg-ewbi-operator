@@ -149,10 +149,11 @@ func TestTokenManager(t *testing.T) {
 
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-secret",
+			Name:      "test-oidc-kube-secret",
 			Namespace: "test-ns",
 		},
 		Data: map[string][]byte{
+			"kubeconfig":    []byte(sampleOidcKubeconfigSibling),
 			"client-secret": []byte("valid-secret"),
 		},
 	}
@@ -170,16 +171,9 @@ func TestTokenManager(t *testing.T) {
 		Spec: v1beta1.FederationSpec{
 			FederationData: &v1beta1.FederationData{
 				K8sOptions: &v1beta1.K8sOptions{
-					Namespace: "host-ns",
-					Auth: &v1beta1.OidcAuthOptions{
-						TokenUrl: "http://idp.local/token",
-						ClientId: "client-1",
-						ClientSecretRef: corev1.SecretKeySelector{
-							LocalObjectReference: corev1.LocalObjectReference{Name: "test-secret"},
-							Key:                  "client-secret",
-						},
-						Audience: "aud-host",
-					},
+					Namespace:   "host-ns",
+					SecretName:  "test-oidc-kube-secret",
+					ContextName: "host-context",
 				},
 			},
 		},
@@ -423,24 +417,6 @@ func TestIsOidcConfigured(t *testing.T) {
 		Build()
 
 	ctx := context.Background()
-
-	t.Run("Returns true when Spec.Auth is configured", func(t *testing.T) {
-		fed := &v1beta1.Federation{
-			Spec: v1beta1.FederationSpec{
-				FederationData: &v1beta1.FederationData{
-					K8sOptions: &v1beta1.K8sOptions{
-						Auth: &v1beta1.OidcAuthOptions{
-							TokenUrl: "http://example.com/token",
-							ClientId: "client-id",
-						},
-					},
-				},
-			},
-		}
-		isOidc, err := IsOidcConfigured(ctx, fakeClient, fed)
-		require.NoError(t, err)
-		assert.True(t, isOidc)
-	})
 
 	t.Run("Returns true when Kubeconfig Secret contains OIDC auth-provider", func(t *testing.T) {
 		fed := &v1beta1.Federation{

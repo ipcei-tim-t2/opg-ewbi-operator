@@ -19,6 +19,7 @@ package auth
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -48,6 +49,10 @@ type TokenRequestOptions struct {
 	ClientAssertionTokenFile string
 	Audience                 string
 	Scopes                   []string
+	// IdPCAData optionally provides PEM-encoded CA certificate(s) to verify the IdP TLS endpoint.
+	IdPCAData []byte
+	// InsecureSkipTLSVerify disables TLS verification for the IdP token endpoint (local dev/test only).
+	InsecureSkipTLSVerify bool
 }
 
 // TokenResponse represents the parsed OAuth2/OIDC token response from the Identity Provider.
@@ -76,16 +81,12 @@ type HTTPTokenClient struct {
 	httpClient *http.Client
 }
 
-// NewHTTPTokenClient creates a new HTTPTokenClient with the given HTTP client or a default one.
+// NewHTTPTokenClient creates a new HTTPTokenClient with the given HTTP client or a default one
+// that uses standard system TLS certificate verification.
 func NewHTTPTokenClient(httpClient *http.Client) *HTTPTokenClient {
 	if httpClient == nil {
 		httpClient = &http.Client{
 			Timeout: DefaultHTTPTimeout,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{
-					InsecureSkipVerify: true,
-				},
-			},
 		}
 	}
 	return &HTTPTokenClient{
@@ -153,8 +154,13 @@ func (c *HTTPTokenClient) RequestToken(ctx context.Context, opts TokenRequestOpt
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
+	httpClient, err := c.httpClientForOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+
 	now := time.Now()
-	resp, err := c.httpClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("token request to %q failed: %w", opts.TokenURL, err)
 	}
@@ -191,6 +197,36 @@ func (c *HTTPTokenClient) RequestToken(ctx context.Context, opts TokenRequestOpt
 	tokenResp.Expiry = now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
 
 	return &tokenResp, nil
+}
+
+func (c *HTTPTokenClient) httpClientForOptions(opts TokenRequestOptions) (*http.Client, error) {
+	// If a custom transport was injected (e.g. unit tests) or no per-request TLS overrides are set,
+	// reuse the configured client directly.
+	if c.httpClient.Transport != nil || (len(opts.IdPCAData) == 0 && !opts.InsecureSkipTLSVerify) {
+		return c.httpClient, nil
+	}
+
+	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: opts.InsecureSkipTLSVerify, //nolint:gosec // Explicitly opted-in per Federation for dev/test environments
+	}
+	if len(opts.IdPCAData) > 0 {
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(opts.IdPCAData) {
+			return nil, fmt.Errorf("failed to parse IdP CA certificate PEM data")
+		}
+		tlsCfg.RootCAs = pool
+	}
+
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tlsCfg
+	return &http.Client{
+		Timeout:   c.httpClient.Timeout,
+		Transport: tr,
+	}, nil
 }
 
 // CalculateRefreshDuration computes the time duration until the next token refresh according to the given refresh factor (e.g. 0.8).

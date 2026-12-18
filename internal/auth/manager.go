@@ -18,6 +18,7 @@ package auth
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"strings"
@@ -66,8 +67,9 @@ func NewTokenManager(client OidcClient) *TokenManager {
 
 // GetToken returns a valid OIDC Access Token for the given Federation resource.
 // If a cached token is still valid (has not reached its 80% refresh mark), it is returned.
-// Otherwise, it resolves credentials (either from fed.Spec.FederationData.K8sOptions.Auth or from
-// the referenced Kubeconfig Secret) and requests a new token from the IdP.
+// Otherwise, it resolves OIDC credentials from the referenced Kubeconfig Secret
+// (supporting client_credentials + ESO or RFC 7523 client-assertion-token-file)
+// and requests a new token from the IdP.
 func (m *TokenManager) GetToken(ctx context.Context, localClient client.Client, fed *v1beta1.Federation) (*TokenResponse, error) {
 	if fed == nil || fed.Spec.FederationData == nil || fed.Spec.FederationData.K8sOptions == nil {
 		return nil, fmt.Errorf("federation has no k8sOptions configured")
@@ -102,48 +104,31 @@ func (m *TokenManager) GetToken(ctx context.Context, localClient client.Client, 
 		}
 	}
 
-	var reqOpts TokenRequestOptions
+	if k8sOpts.SecretName == "" {
+		return nil, fmt.Errorf("federation %s/%s does not have k8sOptions.secretName configured", fed.GetNamespace(), fed.GetName())
+	}
 
-	if k8sOpts.Auth != nil {
-		// Path A: Direct CRD Spec-based OIDC Auth
-		clientSecret, err := ResolveSecretKey(ctx, localClient, fed.GetNamespace(), k8sOpts.Auth.ClientSecretRef)
-		if err != nil {
-			return nil, fmt.Errorf("failed to resolve clientSecretRef for federation %q: %w", cacheKey, err)
-		}
-
-		reqOpts = TokenRequestOptions{
-			TokenURL:     k8sOpts.Auth.TokenUrl,
-			ClientID:     k8sOpts.Auth.ClientId,
-			ClientSecret: clientSecret,
-			Audience:     k8sOpts.Auth.Audience,
-			Scopes:       k8sOpts.Auth.Scopes,
-		}
-	} else if k8sOpts.SecretName != "" {
-		// Path B: Kubeconfig Ingestion with In-Memory Session Handover
-		kubeBytes, err := ResolveSecretBytes(ctx, localClient, fed.Namespace, k8sOpts.SecretName, "kubeconfig")
-		if err != nil {
-			var fallbackErr error
-			kubeBytes, fallbackErr = ResolveSecretBytes(ctx, localClient, fed.Namespace, k8sOpts.SecretName, "config")
+	kubeBytes, err := ResolveSecretBytes(ctx, localClient, fed.Namespace, k8sOpts.SecretName, "kubeconfig")
+	if err != nil {
+		var fallbackErr error
+		kubeBytes, fallbackErr = ResolveSecretBytes(ctx, localClient, fed.Namespace, k8sOpts.SecretName, "config")
+		if fallbackErr != nil {
+			kubeBytes, fallbackErr = ResolveSecretBytes(ctx, localClient, fed.Namespace, k8sOpts.SecretName, "kubeconfig.yaml")
 			if fallbackErr != nil {
-				kubeBytes, fallbackErr = ResolveSecretBytes(ctx, localClient, fed.Namespace, k8sOpts.SecretName, "kubeconfig.yaml")
-				if fallbackErr != nil {
-					return nil, fmt.Errorf("failed to retrieve kubeconfig from secret %s/%s: %w", fed.Namespace, k8sOpts.SecretName, err)
-				}
+				return nil, fmt.Errorf("failed to retrieve kubeconfig from secret %s/%s: %w", fed.Namespace, k8sOpts.SecretName, err)
 			}
 		}
-
-		oidcCfg, err := ExtractOidcClusterConfig(ctx, localClient, fed.Namespace, kubeBytes, k8sOpts.ContextName, k8sOpts.SecretName)
-		if err != nil {
-			return nil, fmt.Errorf("failed to extract OIDC config from kubeconfig for federation %q: %w", cacheKey, err)
-		}
-		if oidcCfg == nil {
-			return nil, fmt.Errorf("kubeconfig in secret %s/%s does not contain OIDC auth-provider configuration", fed.Namespace, k8sOpts.SecretName)
-		}
-
-		reqOpts = oidcCfg.TokenRequestOpts
-	} else {
-		return nil, fmt.Errorf("federation %s/%s does not have OIDC Auth or SecretName configured", fed.GetNamespace(), fed.GetName())
 	}
+
+	oidcCfg, err := ExtractOidcClusterConfig(ctx, localClient, fed.Namespace, kubeBytes, k8sOpts.ContextName, k8sOpts.SecretName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to extract OIDC config from kubeconfig for federation %q: %w", cacheKey, err)
+	}
+	if oidcCfg == nil {
+		return nil, fmt.Errorf("kubeconfig in secret %s/%s does not contain OIDC auth-provider configuration", fed.Namespace, k8sOpts.SecretName)
+	}
+
+	reqOpts := oidcCfg.TokenRequestOpts
 
 	resp, err := m.client.RequestToken(ctx, reqOpts)
 	if err != nil {
@@ -167,20 +152,14 @@ func (m *TokenManager) Invalidate(key string) {
 	delete(m.tokens, key)
 }
 
-// IsOidcConfigured checks whether the Federation resource is configured to use dynamic OIDC M2M authentication,
-// either directly via fed.Spec.FederationData.K8sOptions.Auth or through an OIDC auth-provider
-// in the referenced Kubeconfig Secret.
+// IsOidcConfigured checks whether the Federation resource is configured to use dynamic OIDC M2M authentication
+// through an OIDC auth-provider in the referenced Kubeconfig Secret.
 func IsOidcConfigured(ctx context.Context, localClient client.Client, fed *v1beta1.Federation) (bool, error) {
 	if fed == nil || fed.Spec.FederationData == nil || fed.Spec.FederationData.K8sOptions == nil {
 		return false, nil
 	}
 
 	k8sOpts := fed.Spec.FederationData.K8sOptions
-	// Direct CRD Spec configuration
-	if k8sOpts.Auth != nil {
-		return true, nil
-	}
-
 	// Kubeconfig Secret reference
 	if k8sOpts.SecretName != "" {
 		kubeBytes, err := ResolveSecretBytes(ctx, localClient, fed.Namespace, k8sOpts.SecretName, "kubeconfig")
@@ -368,11 +347,20 @@ func ExtractOidcClusterConfig(
 		scopes = []string{"openid"}
 	}
 
-	// 8. Resolve CA Data
+	// 8. Resolve CA Data (Cluster + optional IdP CA)
 	caData := clusterObj.CertificateAuthorityData
 	if len(caData) == 0 && clusterObj.CertificateAuthority != "" {
 		if fileBytes, err := os.ReadFile(clusterObj.CertificateAuthority); err == nil {
 			caData = fileBytes
+		}
+	}
+
+	var idpCAData []byte
+	if rawIdPCA := authCfg["idp-certificate-authority-data"]; rawIdPCA != "" {
+		if decoded, err := base64.StdEncoding.DecodeString(rawIdPCA); err == nil {
+			idpCAData = decoded
+		} else {
+			return nil, fmt.Errorf("failed to base64-decode idp-certificate-authority-data: %w", err)
 		}
 	}
 
@@ -387,6 +375,8 @@ func ExtractOidcClusterConfig(
 			ClientAssertionTokenFile: clientAssertionTokenFile,
 			Audience:                 audience,
 			Scopes:                   scopes,
+			IdPCAData:                idpCAData,
+			InsecureSkipTLSVerify:    clusterObj.InsecureSkipTLSVerify,
 		},
 	}, nil
 }

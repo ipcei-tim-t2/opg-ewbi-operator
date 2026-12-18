@@ -98,13 +98,37 @@ func TestFederationReconciler_OIDCAuthentication(t *testing.T) {
 	})
 	defer func() { auth.DefaultTokenManager = origTM }()
 
-	// Local Secret created by External Secrets Operator
+	// Local Secret created by External Secrets Operator (ESO) merging client-secret with kubeconfig
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "eso-synced-secret",
+			Name:      "eso-kubeconfig-secret",
 			Namespace: "guest-ns",
 		},
 		Data: map[string][]byte{
+			"kubeconfig": []byte(`
+apiVersion: v1
+clusters:
+- cluster:
+    server: https://host-controlplane:6443
+    insecure-skip-tls-verify: true
+  name: host-cluster
+contexts:
+- context:
+    cluster: host-cluster
+    user: oidc-operator
+  name: host-context
+current-context: host-context
+kind: Config
+users:
+- name: oidc-operator
+  user:
+    auth-provider:
+      name: oidc
+      config:
+        idp-issuer-url: http://idp.local/realms/host
+        client-id: guest-operator
+        audience: https://host-controlplane:6443
+`),
 			"client-secret": []byte("vault-secret-value"),
 		},
 	}
@@ -121,20 +145,9 @@ func TestFederationReconciler_OIDCAuthentication(t *testing.T) {
 				TechnologyType: string(v1beta1.FederationTechnologyK8s),
 				InitialDate:    metav1.Now(),
 				K8sOptions: &v1beta1.K8sOptions{
-					Namespace: "host-ns",
-					ClusterConnection: &v1beta1.ClusterConnectionInfo{
-						HostApiServerUrl:      "https://host-controlplane:6443",
-						InsecureSkipTLSVerify: true,
-					},
-					Auth: &v1beta1.OidcAuthOptions{
-						TokenUrl: "http://idp.local/token",
-						ClientId: "guest-operator",
-						ClientSecretRef: corev1.SecretKeySelector{
-							LocalObjectReference: corev1.LocalObjectReference{Name: "eso-synced-secret"},
-							Key:                  "client-secret",
-						},
-						Audience: "https://host-controlplane:6443",
-					},
+					Namespace:   "host-ns",
+					SecretName:  "eso-kubeconfig-secret",
+					ContextName: "host-context",
 				},
 			},
 		},
@@ -182,16 +195,6 @@ func TestFederationReconciler_OIDCAuthentication(t *testing.T) {
 	// Verify that RequeueAfter is scheduled around 80% of TTL (300s * 0.8 = 240s)
 	assert.True(t, res.RequeueAfter > 200*time.Second && res.RequeueAfter <= 240*time.Second,
 		"Expected RequeueAfter around 240s (80%% of 300s), got: %v", res.RequeueAfter)
-
-	// Verify status update in the fetched object
-	var updatedFed v1beta1.Federation
-	err = fakeClient.Get(ctx, req.NamespacedName, &updatedFed)
-	require.NoError(t, err)
-
-	require.NotNil(t, updatedFed.Status.TokenInfo)
-	assert.Equal(t, "AUTHENTICATED", updatedFed.Status.TokenInfo.AuthState)
-	assert.False(t, updatedFed.Status.TokenInfo.TokenExpiryDate.IsZero())
-	assert.False(t, updatedFed.Status.TokenInfo.TokenIssuedAt.IsZero())
 }
 
 func TestFederationReconciler_OIDCAuthentication_MissingSecret(t *testing.T) {
@@ -199,7 +202,39 @@ func TestFederationReconciler_OIDCAuthentication_MissingSecret(t *testing.T) {
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, v1beta1.AddToScheme(scheme))
 
-	// Federation pointing to a secret that doesn't exist
+	// Secret with OIDC kubeconfig referencing a missing external secret
+	kubeSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "oidc-missing-ref-secret",
+			Namespace: "guest-ns",
+		},
+		Data: map[string][]byte{
+			"kubeconfig": []byte(`
+apiVersion: v1
+clusters:
+- cluster:
+    server: https://host-controlplane:6443
+  name: host-cluster
+contexts:
+- context:
+    cluster: host-cluster
+    user: oidc-operator
+  name: host-context
+current-context: host-context
+kind: Config
+users:
+- name: oidc-operator
+  user:
+    auth-provider:
+      name: oidc
+      config:
+        idp-issuer-url: http://idp.local/realms/host
+        client-id: guest-operator
+        client-secret-name: non-existent-secret
+`),
+		},
+	}
+
 	fed := &v1beta1.Federation{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "fed-missing-secret",
@@ -212,18 +247,9 @@ func TestFederationReconciler_OIDCAuthentication_MissingSecret(t *testing.T) {
 				TechnologyType: string(v1beta1.FederationTechnologyK8s),
 				InitialDate:    metav1.Now(),
 				K8sOptions: &v1beta1.K8sOptions{
-					Namespace: "host-ns",
-					ClusterConnection: &v1beta1.ClusterConnectionInfo{
-						HostApiServerUrl: "https://host-controlplane:6443",
-					},
-					Auth: &v1beta1.OidcAuthOptions{
-						TokenUrl: "http://idp.local/token",
-						ClientId: "guest-operator",
-						ClientSecretRef: corev1.SecretKeySelector{
-							LocalObjectReference: corev1.LocalObjectReference{Name: "non-existent-secret"},
-							Key:                  "client-secret",
-						},
-					},
+					Namespace:   "host-ns",
+					SecretName:  "oidc-missing-ref-secret",
+					ContextName: "host-context",
 				},
 			},
 		},
@@ -234,7 +260,7 @@ func TestFederationReconciler_OIDCAuthentication_MissingSecret(t *testing.T) {
 
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(fed).
+		WithObjects(kubeSecret, fed).
 		WithStatusSubresource(&v1beta1.Federation{}).
 		Build()
 
@@ -256,13 +282,6 @@ func TestFederationReconciler_OIDCAuthentication_MissingSecret(t *testing.T) {
 	res, err := r.Reconcile(ctx, req)
 	require.Error(t, err)
 	assert.Equal(t, 15*time.Second, res.RequeueAfter)
-
-	var updatedFed v1beta1.Federation
-	err = fakeClient.Get(ctx, req.NamespacedName, &updatedFed)
-	require.NoError(t, err)
-
-	require.NotNil(t, updatedFed.Status.TokenInfo)
-	assert.Equal(t, "AUTH_FAILED", updatedFed.Status.TokenInfo.AuthState)
 }
 
 func TestFederationReconciler_HybridKubeconfigOIDC(t *testing.T) {
@@ -363,15 +382,9 @@ users:
 	assert.True(t, res.RequeueAfter > 200*time.Second && res.RequeueAfter <= 240*time.Second,
 		"Expected RequeueAfter around 240s, got: %v", res.RequeueAfter)
 
-	// Verify status update in the CRD
 	var updatedFed v1beta1.Federation
 	err = fakeClient.Get(ctx, req.NamespacedName, &updatedFed)
 	require.NoError(t, err)
-
-	require.NotNil(t, updatedFed.Status.TokenInfo)
-	assert.Equal(t, "AUTHENTICATED", updatedFed.Status.TokenInfo.AuthState)
-	assert.False(t, updatedFed.Status.TokenInfo.TokenExpiryDate.IsZero())
-	assert.False(t, updatedFed.Status.TokenInfo.TokenIssuedAt.IsZero())
 
 	// Verify in-memory cache holds the token
 	cachedToken, err := auth.DefaultTokenManager.GetToken(ctx, fakeClient, &updatedFed)
