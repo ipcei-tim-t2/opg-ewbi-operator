@@ -269,7 +269,7 @@ func (r *FederationReconciler) Reconcile(
 		return ctrl.Result{}, nil
 	}
 
-	isNewFed := fed.Status.State == ""
+	isNewFed := fed.Status.State == "" && (!isGuest || (fed.Status.FederationContextId == "" && fed.Labels[v1beta1.ResourceIdLabel] == ""))
 	watchers := []client.ObjectList{
 		&v1beta1.ImageList{},
 		&v1beta1.AvailabilityZoneList{},
