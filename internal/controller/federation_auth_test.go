@@ -98,7 +98,7 @@ func TestFederationReconciler_OIDCAuthentication(t *testing.T) {
 	})
 	defer func() { auth.DefaultTokenManager = origTM }()
 
-	// Local Secret created by External Secrets Operator (ESO) merging client-secret with kubeconfig
+	// Local Secret containing OIDC kubeconfig with sibling client-secret key
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "eso-kubeconfig-secret",

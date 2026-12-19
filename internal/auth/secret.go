@@ -27,7 +27,7 @@ import (
 )
 
 // ResolveSecretKey resolves the string value of a given corev1.SecretKeySelector within the specified namespace.
-// It retrieves the Kubernetes Secret (typically populated by External Secrets Operator) and extracts the key.
+// It retrieves the Kubernetes Secret and extracts the specified key.
 func ResolveSecretKey(ctx context.Context, c client.Client, namespace string, sel corev1.SecretKeySelector) (string, error) {
 	if sel.Name == "" {
 		return "", fmt.Errorf("secretKeyRef name cannot be empty")

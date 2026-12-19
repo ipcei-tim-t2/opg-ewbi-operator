@@ -312,7 +312,7 @@ func (r *FederationReconciler) Reconcile(
 		}
 	} else {
 		// Guest federation handling
-		// Handle Zero-Trust dynamic OIDC M2M authentication and token lifecycle via Kubeconfig auth-provider
+		// Handle OIDC authentication and token refresh lifecycle if configured in kubeconfig
 		var tokenRequeue time.Duration
 		if !isRest && fed.Spec.FederationData != nil && fed.Spec.FederationData.K8sOptions != nil {
 			isOidc, oidcErr := auth.IsOidcConfigured(ctx, r.Client, &fed)

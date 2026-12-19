@@ -52,22 +52,22 @@ func CompareSameAZs(s1, s2 []v1beta1.ZoneDetails) bool {
 }
 
 // Build a Kubernetes client and dynamic client for the host cluster.
-// Supports both Zero-Trust dynamic OIDC M2M authentication (via Kubeconfig auth-provider) and legacy static kubeconfig secrets.
+// Supports OIDC kubeconfig auth-provider (in-memory bearer tokens) and static kubeconfig secrets.
 func buildHostClient(ctx context.Context, fed *v1beta1.Federation, r client.Client, scheme *runtime.Scheme) (client.Client, dynamic.Interface, error) {
 	if fed.Spec.FederationData != nil && fed.Spec.FederationData.K8sOptions != nil {
 		k8sOpts := fed.Spec.FederationData.K8sOptions
 
-		// Kubeconfig Secret (Supports both Hybrid OIDC Ingestion and Legacy Static credentials)
+		// Kubeconfig Secret (OIDC auth-provider or static credentials)
 		if k8sOpts.SecretName != "" {
 			kubeconfigBytes, err := GetKubeconfigFromSecret(ctx, r, k8sOpts.SecretName, fed.Namespace)
 			if err != nil {
 				return nil, nil, err
 			}
 
-			// Check if this kubeconfig has an OIDC auth-provider configuration (Hybrid Architecture)
+			// Check if this kubeconfig uses an OIDC auth-provider
 			oidcClusterCfg, oidcErr := auth.ExtractOidcClusterConfig(ctx, r, fed.Namespace, kubeconfigBytes, k8sOpts.ContextName, k8sOpts.SecretName)
 			if oidcErr == nil && oidcClusterCfg != nil {
-				// Hybrid Architecture: In-Memory OIDC Session Handover (Zero-Fork)
+				// Obtain short-lived OIDC bearer token in memory
 				tokenResp, err := auth.DefaultTokenManager.GetToken(ctx, r, fed)
 				if err != nil {
 					return nil, nil, fmt.Errorf("failed to obtain OIDC token for host cluster from kubeconfig session: %w", err)

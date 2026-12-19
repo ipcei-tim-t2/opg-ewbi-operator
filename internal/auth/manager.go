@@ -47,7 +47,7 @@ type ClusterOidcConfig struct {
 }
 
 // TokenManager manages the in-memory cache and lifecycle of OIDC tokens for Federations.
-// Raw JWT tokens are NEVER stored in Kubernetes Status or on disk, preserving Zero-Trust security.
+// Raw JWT tokens are kept in memory only and never persisted in Kubernetes Status or on disk.
 type TokenManager struct {
 	client OidcClient
 	mu     sync.RWMutex
@@ -68,7 +68,7 @@ func NewTokenManager(client OidcClient) *TokenManager {
 // GetToken returns a valid OIDC Access Token for the given Federation resource.
 // If a cached token is still valid (has not reached its 80% refresh mark), it is returned.
 // Otherwise, it resolves OIDC credentials from the referenced Kubeconfig Secret
-// (supporting client_credentials + ESO or RFC 7523 client-assertion-token-file)
+// (supporting client_credentials or RFC 7523 client-assertion-token-file)
 // and requests a new token from the IdP.
 func (m *TokenManager) GetToken(ctx context.Context, localClient client.Client, fed *v1beta1.Federation) (*TokenResponse, error) {
 	if fed == nil || fed.Spec.FederationData == nil || fed.Spec.FederationData.K8sOptions == nil {
